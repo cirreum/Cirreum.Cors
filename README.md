@@ -90,6 +90,32 @@ The CORS configuration is defined under the `Cirreum:Cors` section in your `apps
 | `methods` | `string[]` | Allowed HTTP methods (case-sensitive, uppercase) | `["GET", "POST", "PUT", "DELETE"]` |
 | `headers` | `string[]` | Request headers that clients can send | `["Authorization", "Content-Type"]` |
 | `exposedHeaders` | `string[]` | Response headers exposed to client-side code | `["Content-Disposition", "X-Total-Count"]` |
+| `preflightMaxAge` | `TimeSpan` | Optional. How long a browser may cache a preflight response (`Access-Control-Max-Age`). Omitted means the header is not sent | `"01:00:00"` |
+
+### Preflight caching
+
+A browser sends an `OPTIONS` preflight ahead of a cross-origin request that carries an
+`Authorization` header, and caches the answer only for as long as `Access-Control-Max-Age`
+allows. Without the header the cache lasts about five seconds, so a client that calls the API
+every few seconds preflights nearly every request. Set `preflightMaxAge` to let the browser
+reuse the answer:
+
+```json
+{
+  "Cirreum": {
+    "Cors": {
+      "default": {
+        "origins": ["https://app.mycompany.com"],
+        "methods": ["GET", "POST"],
+        "headers": ["Authorization", "Content-Type"],
+        "preflightMaxAge": "01:00:00"
+      }
+    }
+  }
+}
+```
+
+Browsers cap the value: Chrome and Edge honour at most two hours, Firefox twenty-four.
 
 ### Multiple Policies Example
 
@@ -130,6 +156,10 @@ While `UseConfiguredCors()` automatically selects the default or first policy, y
 // Use a specific named policy
 app.UseCors("public-api");
 ```
+
+The `default` section is registered as the ASP.NET Core default policy, not under its section
+name. Apply it with `UseCors()` and look it up with
+`options.GetPolicy(options.DefaultPolicyName)`; `GetPolicy("Default")` returns `null`.
 
 ### Accessing Pre-defined Policy Names
 

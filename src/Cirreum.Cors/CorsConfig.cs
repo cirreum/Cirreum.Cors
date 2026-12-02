@@ -16,7 +16,8 @@
 ///         "origins": ["https://*.mycompany.com", "https://app.mycompany.com"],
 ///         "methods": ["GET", "POST", "PUT", "DELETE"],
 ///         "headers": ["Authorization", "Content-Type"],
-///         "exposedHeaders": ["Content-Disposition"]
+///         "exposedHeaders": ["Content-Disposition"],
+///         "preflightMaxAge": "01:00:00"
 ///       },
 ///       "public-api": {
 ///         "origins": ["*"],
@@ -54,4 +55,11 @@ public class CorsConfig {
 	/// These are response headers that the browser should make visible to client-side code.
 	/// </summary>
 	public List<string> ExposedHeaders { get; set; } = [];
+
+	/// <summary>
+	/// How long a browser may cache the response to a preflight request, sent as the
+	/// <c>Access-Control-Max-Age</c> header. When <see langword="null"/>, the header is not sent
+	/// and the browser applies its own default.
+	/// </summary>
+	public TimeSpan? PreflightMaxAge { get; set; }
 }

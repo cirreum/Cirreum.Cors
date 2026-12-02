@@ -46,7 +46,8 @@ public static class BuilderExtensions {
 	///         "origins": ["https://*.mycompany.com", "https://app.mycompany.com"],
 	///         "methods": ["GET", "POST", "PUT", "DELETE"],
 	///         "headers": ["Authorization", "Content-Type"],
-	///         "exposedHeaders": ["Content-Disposition"]
+	///         "exposedHeaders": ["Content-Disposition"],
+	///         "preflightMaxAge": "01:00:00"
 	///       },
 	///       "public-api": {
 	///         "origins": ["*"],
@@ -223,6 +224,10 @@ public static class BuilderExtensions {
 			.WithMethods([.. config.Methods])
 			.WithHeaders([.. config.Headers])
 			.WithExposedHeaders([.. config.ExposedHeaders]);
+
+		if (config.PreflightMaxAge is { } preflightMaxAge) {
+			policy.SetPreflightMaxAge(preflightMaxAge);
+		}
 
 	}
 
