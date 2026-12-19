@@ -1,4 +1,4 @@
-﻿namespace Microsoft.AspNetCore.Hosting;
+namespace Microsoft.AspNetCore.Hosting;
 
 using Cirreum.Cors;
 using Microsoft.AspNetCore.Builder;
@@ -6,12 +6,16 @@ using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Options;
-using System.Text.Json;
+using Microsoft.Extensions.Logging;
 
-public static class BuilderExtensions {
+/// <summary>
+/// Registers the CORS policies of an application from its configuration, and applies them.
+/// </summary>
+public static partial class BuilderExtensions {
 
 	private const string CorsConfigurationKey = "Cirreum:Cors";
+	private const string AllowedClientsVariable = "Cirreum_CORS_ALLOWEDCLIENTS";
+	private const string Any = "*";
 
 	// The app-name header every Cirreum remote client sends; always added to a policy's allowed
 	// headers so a browser preflight can never strip it.
@@ -30,9 +34,14 @@ public static class BuilderExtensions {
 	/// Adds CORS configuration from the host application builder.
 	/// </summary>
 	/// <param name="builder">The host application builder.</param>
-	/// <param name="configurationKey">Optional, custom configuration key. Defaults to <see cref="CorsConfigurationKey"/></param>
+	/// <param name="configurationKey">Optional, custom configuration key. Defaults to <c>Cirreum:Cors</c>.</param>
 	/// <returns>The host application builder for chaining.</returns>
 	/// <remarks>
+	/// <para>
+	/// The policy named <c>default</c> is required. It is the ASP.NET Core default policy, and can
+	/// also be applied by name. When the environment variable <c>Cirreum_CORS_ALLOWEDCLIENTS</c> is set, its origins
+	/// (separated by commas or semicolons) replace those of the default policy.
+	/// </para>
 	/// <para>
 	/// Configure in appsettings.json under "Cirreum:Cors" section as a dictionary of named policies.
 	/// </para>
@@ -60,6 +69,8 @@ public static class BuilderExtensions {
 	/// }</code>
 	/// </para>
 	/// </remarks>
+	/// <exception cref="InvalidOperationException">The section or its default policy is missing, or an origin can
+	/// never match.</exception>
 	public static IHostApplicationBuilder ConfigureCors(
 		this IHostApplicationBuilder builder,
 		string configurationKey = CorsConfigurationKey) {
@@ -80,142 +91,75 @@ public static class BuilderExtensions {
 
 		var configSection = configuration.GetSection(configurationKey);
 		if (!configSection.Exists()) {
-			throw new InvalidOperationException("CORS configuration section is missing.");
+			throw new InvalidOperationException($"CORS configuration section '{configurationKey}' is missing.");
 		}
 
-		var corsConfigs = new Dictionary<string, CorsConfig>(StringComparer.OrdinalIgnoreCase);
-		var children = configSection.GetChildren();
-		foreach (var child in children) {
-			var corsConfigPolicy = child.Get<CorsConfig>();
-			if (corsConfigPolicy != null) {
-				corsConfigs.Add(child.Key, corsConfigPolicy);
+		var configs = new Dictionary<string, CorsConfig>(StringComparer.OrdinalIgnoreCase);
+		foreach (var child in configSection.GetChildren()) {
+			if (child.Get<CorsConfig>() is { } config) {
+				// A list merges with the lists of other configuration sources by position; a single value replaces it.
+				if (SplitOrigins(child[nameof(CorsConfig.Origins)]) is { Count: > 0 } origins) {
+					config.Origins = origins;
+				}
+				configs.Add(child.Key, config);
 			}
 		}
 
-		if (corsConfigs.Count == 0 || !corsConfigs.ContainsKey("Default")) {
-			throw new InvalidOperationException("No CORS policy named 'Default' found in configuration and is required.");
+		if (!configs.TryGetValue(ConfiguredCorsPolicy.Default, out var defaultConfig)) {
+			throw new InvalidOperationException(
+				$"No CORS policy named '{ConfiguredCorsPolicy.Default}' found in configuration section '{configurationKey}' and is required.");
 		}
 
-		var envAllowedClients = Environment.GetEnvironmentVariable("Cirreum_CORS_ALLOWEDCLIENTS");
-		if (!string.IsNullOrWhiteSpace(envAllowedClients)) {
-			// Split by comma or semicolon to support multiple origins
-			var origins = envAllowedClients.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries)
-				.Select(o => o.Trim())
-				.Where(o => !string.IsNullOrWhiteSpace(o))
-				.ToList();
-
-			if (origins.Count > 0) {
-
-				// Try to get the default policy first
-				var targetPolicyKey = corsConfigs.Keys.FirstOrDefault(k => k.Equals("default", StringComparison.OrdinalIgnoreCase));
-
-				// If no default policy, use the first policy
-				if (string.IsNullOrWhiteSpace(targetPolicyKey)) {
-					targetPolicyKey = corsConfigs.Keys.FirstOrDefault();
-				}
-
-				if (!string.IsNullOrWhiteSpace(targetPolicyKey) && corsConfigs.TryGetValue(targetPolicyKey, out var targetPolicy)) {
-					// Replace or append origins based on your needs
-					targetPolicy.Origins = origins; // Replace existing origins
-#if DEBUG
-					Console.WriteLine($"Updated CORS policy '{targetPolicyKey}' origins from Cirreum_CORS_ALLOWEDCLIENTS environment variable");
-#endif
-				}
-			}
+		if (SplitOrigins(Environment.GetEnvironmentVariable(AllowedClientsVariable)) is { Count: > 0 } allowedClients) {
+			defaultConfig.Origins = allowedClients;
 		}
 
-		// Add the required header to either default policy or the first policy
-		EnsureRequiredHeaderExists(corsConfigs);
+		ConfiguredCorsPolicy[] policies = [.. configs.Select(c => Prepare(c.Key, c.Value))];
+		foreach (var policy in policies) {
+			services.AddSingleton(policy);
+		}
 
-		services.AddCors(o => {
-			foreach (var corsPolicyConfig in corsConfigs) {
-				o.AddCorsPolicy(corsPolicyConfig.Key, corsPolicyConfig.Value);
+		services.AddCors(options => {
+			foreach (var configured in policies) {
+				var (name, config, _) = configured;
+				if (configured.IsDefault) {
+					options.DefaultPolicyName = ConfiguredCorsPolicy.Default;
+					options.AddDefaultPolicy(policy => policy.Apply(config));
+				}
+				// ASP.NET Core compares policy names by case, so the name as configured works as well.
+				options.AddPolicy(name, policy => policy.Apply(config));
 			}
 		});
 
-		// store in DI Container for later consumption during UseConfiguredCors
-		var defaultPolicy = corsConfigs.FirstOrDefault(c => c.Key.Equals("default", StringComparison.OrdinalIgnoreCase));
-		if (string.IsNullOrWhiteSpace(defaultPolicy.Key)) {
-			var firstPolicy = corsConfigs.FirstOrDefault();
-			if (!string.IsNullOrWhiteSpace(firstPolicy.Key) && firstPolicy.Value is not null) {
-				services
-					.AddOptions<CorsAssignedPolicy>()
-					.Configure(o => o.ActivePolicyName = firstPolicy.Key);
-			}
-		}
-
 	}
 
-	/// <summary>
-	/// Ensures that the required header is added to either the default policy or the first policy
-	/// </summary>
-	private static void EnsureRequiredHeaderExists(Dictionary<string, CorsConfig> corsConfigs) {
+	private static List<string> SplitOrigins(string? value) =>
+		[.. (value ?? "").Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
-		// Try to get the default policy first
-		var targetPolicyKey = corsConfigs.Keys.FirstOrDefault(k => k.Equals("default", StringComparison.OrdinalIgnoreCase));
+	// Validates and completes a policy before the host is built, so a mistake stops the application here.
+	private static ConfiguredCorsPolicy Prepare(string name, CorsConfig config) {
 
-		// If no default policy, use the first policy
-		if (string.IsNullOrWhiteSpace(targetPolicyKey)) {
-			targetPolicyKey = corsConfigs.Keys.FirstOrDefault();
+		List<string> origins = [.. config.Origins.Select(origin => CorsOrigin.Normalize(origin, name))];
+		var anyOrigin = origins.Contains(CorsOrigin.Any);
+		config.Origins = anyOrigin ? [CorsOrigin.Any] : origins;
+
+		// ASP.NET Core reads '*' as "any" only when it is the single value. In a list, browsers do not count it
+		// as covering the Authorization header.
+		if (config.Methods.Contains(Any)) {
+			config.Methods = [Any];
+		}
+		if (config.Headers.Contains(Any)) {
+			config.Headers = [Any];
+		} else if (!config.Headers.Contains(RequiredHeader, StringComparer.OrdinalIgnoreCase)) {
+			config.Headers = [.. config.Headers, RequiredHeader];
 		}
 
-		if (!string.IsNullOrWhiteSpace(targetPolicyKey) && corsConfigs.TryGetValue(targetPolicyKey, out var targetPolicy)) {
-			// Check if the required header is already in the list
-			if (!targetPolicy.Headers.Contains(RequiredHeader, StringComparer.OrdinalIgnoreCase)) {
-				// Add the required header
-				var headers = targetPolicy.Headers.ToList();
-				headers.Add(RequiredHeader);
-				targetPolicy.Headers = headers;
-#if DEBUG
-				Console.WriteLine($"Added required header '{RequiredHeader}' to CORS policy '{targetPolicyKey}'");
-#endif
-			}
-		}
+		return new ConfiguredCorsPolicy(name, config, IgnoredOrigins: anyOrigin && origins.Count > 1);
 	}
 
-	private static void AddCorsPolicy(this CorsOptions o, string policyName, CorsConfig config) {
+	private static void Apply(this CorsPolicyBuilder policy, CorsConfig config) {
 
-		var hasStarValue = config.Origins.Contains("*");
-
-		// First check - if we have * origin in the list, simplify to just a single *
-		if (hasStarValue) {
-			if (config.Origins.Count > 1) {
-				Console.WriteLine($"CORS configuration for Policy '{policyName}' contains '*' along with specific origins. All specific origins will be ignored.");
-			}
-			// if any single origin is a *, then the rest are ignore, so we remove them
-			config.Origins = ["*"];
-		}
-
-		// Then for HTTP validation, we want to throw if:
-		// - We DON'T have a star value AND
-		// - We have any HTTP origins
-		var hasInvalidOrigin = !hasStarValue && config.Origins.Any(origin => origin.StartsWith("http://"));
-		if (hasInvalidOrigin) {
-			throw new ArgumentException("Non-wildcard origins, must use HTTPS");
-		}
-
-		var hasWildcardSubdomain =
-			config.Origins.Any(origin => origin.StartsWith("https://*."));
-
-
-		if (policyName.Equals("default", StringComparison.OrdinalIgnoreCase)) {
-			o.AddDefaultPolicy(policy => {
-				policy.ConfigurePolicy(config, hasWildcardSubdomain);
-			});
-		} else {
-			o.AddPolicy(policyName, policy => {
-				policy.ConfigurePolicy(config, hasWildcardSubdomain);
-			});
-		}
-
-		Console.WriteLine("Configured Cors Policy: " + policyName);
-		Console.WriteLine($"{JsonSerializer.Serialize(config, jsonOptions)}");
-
-	}
-	private static readonly JsonSerializerOptions jsonOptions = new JsonSerializerOptions { WriteIndented = true };
-	private static void ConfigurePolicy(this CorsPolicyBuilder policy, CorsConfig config, bool hasWildcardSubdomain) {
-
-		if (hasWildcardSubdomain) {
+		if (config.Origins.Any(origin => origin.StartsWith("https://*.", StringComparison.Ordinal))) {
 			policy.SetIsOriginAllowedToAllowWildcardSubdomains();
 		}
 
@@ -232,24 +176,63 @@ public static class BuilderExtensions {
 	}
 
 	/// <summary>
-	/// Uses either the first configured Cors Policy or the Default Policy.
+	/// Applies the default CORS policy to every endpoint that does not name another, refuses WebSocket requests from
+	/// origins the policy does not allow, and logs the configured policies.
 	/// </summary>
 	/// <param name="app">The current <see cref="IApplicationBuilder"/> instance to configure.</param>
 	/// <returns>The <see cref="IApplicationBuilder"/></returns>
 	/// <remarks>
-	/// <see cref="ConfigureCors(IHostApplicationBuilder, string)"/>
+	/// Call it after routing, so that the policy of the endpoint is known, and after forwarded headers are applied.
+	/// Requires <see cref="ConfigureCors(IHostApplicationBuilder, string)"/>. A policy opts out of the WebSocket check
+	/// with <see cref="CorsConfig.CheckWebSocketOrigin"/>.
 	/// </remarks>
 	public static IApplicationBuilder UseConfiguredCors(this IApplicationBuilder app) {
 
-		var assignedPolicy = app.ApplicationServices.GetService<IOptions<CorsAssignedPolicy>>();
-		if (assignedPolicy is null || string.IsNullOrWhiteSpace(assignedPolicy.Value.ActivePolicyName)) {
-			app.UseCors();
-			return app;
+		if (app.ApplicationServices.GetService<ILoggerFactory>()?.CreateLogger("Cirreum.Cors") is { } logger) {
+			var isDevelopment = app.ApplicationServices.GetService<IHostEnvironment>()?.IsDevelopment() is true;
+			foreach (var (name, config, ignoredOrigins) in app.ApplicationServices.GetServices<ConfiguredCorsPolicy>()) {
+				if (logger.IsEnabled(LogLevel.Information)) {
+					LogPolicy(
+						logger,
+						name,
+						string.Join(", ", config.Origins),
+						string.Join(", ", config.Methods),
+						string.Join(", ", config.Headers),
+						string.Join(", ", config.ExposedHeaders),
+						config.PreflightMaxAge?.ToString() ?? "not set",
+						config.CheckWebSocketOrigin ? "on" : "off");
+				}
+				if (ignoredOrigins) {
+					LogIgnoredOrigins(logger, name);
+				}
+				if (config.Origins.Count == 0) {
+					LogNoOrigins(logger, name);
+				}
+				if (!isDevelopment && config.Origins.Where(CorsOrigin.IsLocal).ToArray() is { Length: > 0 } local) {
+					LogLocalOrigins(logger, name, string.Join(", ", local));
+				}
+			}
 		}
 
-		app.UseCors(assignedPolicy.Value.ActivePolicyName);
-		return app;
+		return app.UseCors().UseMiddleware<WebSocketOriginMiddleware>();
 
 	}
+
+	[LoggerMessage(EventId = 1, Level = LogLevel.Information,
+		Message = "CORS policy '{Policy}': origins [{Origins}], methods [{Methods}], headers [{Headers}], exposed headers [{ExposedHeaders}], preflight max age {PreflightMaxAge}, WebSocket origin check {WebSocketCheck}.")]
+	private static partial void LogPolicy(
+		ILogger logger, string policy, string origins, string methods, string headers, string exposedHeaders, string preflightMaxAge, string webSocketCheck);
+
+	[LoggerMessage(EventId = 2, Level = LogLevel.Warning,
+		Message = "CORS policy '{Policy}' allows any origin ('*'), so its other origins are ignored.")]
+	private static partial void LogIgnoredOrigins(ILogger logger, string policy);
+
+	[LoggerMessage(EventId = 3, Level = LogLevel.Warning,
+		Message = "CORS policy '{Policy}' has no origins, so it allows no browser application from another origin.")]
+	private static partial void LogNoOrigins(ILogger logger, string policy);
+
+	[LoggerMessage(EventId = 4, Level = LogLevel.Warning,
+		Message = "CORS policy '{Policy}' allows local origins outside Development: {Origins}. Lists in configuration merge by position; set 'Origins' to a single value to replace the whole list.")]
+	private static partial void LogLocalOrigins(ILogger logger, string policy, string origins);
 
 }

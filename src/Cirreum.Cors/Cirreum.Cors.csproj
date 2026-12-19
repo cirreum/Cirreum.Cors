@@ -1,9 +1,13 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 	
 	<PropertyGroup>
-		<Description>Api Cors options.</Description>
-		<PackageTags>cors,csharp,api</PackageTags>
+		<Description>CORS policies for ASP.NET Core from configuration: named policies, HTTPS and origin checks at startup, wildcard subdomains and preflight caching.</Description>
+		<PackageTags>cirreum;cors;aspnetcore;api</PackageTags>
 	</PropertyGroup>
+
+	<ItemGroup Label="InternalsVisibleTo" Condition="'$(IsLocalBuild)' == 'true'">
+		<InternalsVisibleTo Include="Cirreum.Cors.Tests" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<FrameworkReference Include="Microsoft.AspNetCore.App" />

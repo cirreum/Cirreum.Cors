@@ -7,6 +7,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 
+// Shares a collection with the tests that set the origins environment variable, so they never overlap.
+[Collection(nameof(CorsPipelineTests))]
 public sealed class ConfigureCorsTests {
 
 	private static CorsOptions BuildCorsOptions(params (string Key, string Value)[] settings) {
@@ -85,14 +87,17 @@ public sealed class ConfigureCorsTests {
 		context.Response.Headers.AccessControlMaxAge.ToString().Should().Be("3600");
 	}
 
-	[Fact]
-	public void DefaultSection_IsRegisteredAsTheDefaultPolicy_NotUnderItsSectionName() {
+	[Theory]
+	[InlineData("Default")]
+	[InlineData("default")]
+	public void DefaultSection_IsTheDefaultPolicy_AndIsFoundByName(string section) {
 		var options = BuildCorsOptions(
-			("Default:origins:0", "https://app.example.com"),
-			("Default:methods:0", "GET"));
+			($"{section}:origins:0", "https://app.example.com"),
+			($"{section}:methods:0", "GET"));
 
-		options.GetPolicy("Default").Should().BeNull();
 		DefaultPolicy(options).Origins.Should().Equal("https://app.example.com");
+		options.GetPolicy("Default")!.Origins.Should().Equal("https://app.example.com");
+		options.GetPolicy(section)!.Origins.Should().Equal("https://app.example.com");
 	}
 
 }

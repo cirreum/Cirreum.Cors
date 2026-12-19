@@ -3,7 +3,7 @@
 [![NuGet Version](https://img.shields.io/nuget/v/Cirreum.Cors.svg?style=flat-square)](https://www.nuget.org/packages/Cirreum.Cors/)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/Cirreum.Cors.svg?style=flat-square)](https://www.nuget.org/packages/Cirreum.Cors/)
 [![GitHub Release](https://img.shields.io/github/v/release/cirreum/Cirreum.Cors?style=flat-square)](https://github.com/cirreum/Cirreum.Cors/releases)
-
+[![.NET](https://img.shields.io/badge/.NET-11.0-003D8F?style=flat-square)](https://dotnet.microsoft.com/)
 
 A flexible and secure CORS (Cross-Origin Resource Sharing) configuration library for ASP.NET Core applications. This library provides a configuration-driven approach to managing CORS policies with built-in security validations and automatic header management.
 
@@ -11,16 +11,15 @@ A flexible and secure CORS (Cross-Origin Resource Sharing) configuration library
 
 - **Configuration-driven**: Define CORS policies in `appsettings.json`
 - **Multiple named policies**: Support for multiple CORS policies in a single application
-- **Security validations**: Automatic HTTPS enforcement for non-wildcard origins
+- **Security validations**: An origin that is not HTTPS, or could never match, stops the application at startup
 - **Wildcard subdomain support**: Built-in support for subdomain wildcards (e.g., `https://*.example.com`)
-- **Automatic header injection**: Automatically adds required headers like `X-Cirreum-App-Name`
-- **Flexible policy selection**: Uses default policy or first configured policy automatically
+- **Automatic header injection**: Adds `X-Cirreum-App-Name` to every policy
+- **Logged at startup**: Each policy is written to the log as the application starts, with a warning for local origins outside Development
+- **WebSocket origin check**: Refuses WebSocket requests from origins the CORS policy does not allow
 
 ## Installation
 
 ```bash
-# Package installation command will depend on your distribution method
-# If published to NuGet:
 dotnet add package Cirreum.Cors
 ```
 
@@ -65,7 +64,7 @@ app.Run();
 
 ### Basic Configuration Structure
 
-The CORS configuration is defined under the `Cirreum:Cors` section in your `appsettings.json`. Each key represents a named policy:
+The CORS configuration is defined under the `Cirreum:Cors` section in your `appsettings.json`. Each key represents a named policy. The `default` policy is required:
 
 ```json
 {
@@ -87,10 +86,11 @@ The CORS configuration is defined under the `Cirreum:Cors` section in your `apps
 | Property | Type | Description | Example |
 |----------|------|-------------|---------|
 | `origins` | `string[]` | List of allowed origins. Use `["*"]` for any origin, `https://*.domain.com` for subdomain wildcards | `["https://app.example.com", "https://*.api.example.com"]` |
-| `methods` | `string[]` | Allowed HTTP methods (case-sensitive, uppercase) | `["GET", "POST", "PUT", "DELETE"]` |
-| `headers` | `string[]` | Request headers that clients can send | `["Authorization", "Content-Type"]` |
+| `methods` | `string[]` | Allowed HTTP methods (case-sensitive, uppercase), or `["*"]` for any | `["GET", "POST", "PUT", "DELETE"]` |
+| `headers` | `string[]` | Request headers that clients can send, or `["*"]` for any | `["Authorization", "Content-Type"]` |
 | `exposedHeaders` | `string[]` | Response headers exposed to client-side code | `["Content-Disposition", "X-Total-Count"]` |
 | `preflightMaxAge` | `TimeSpan` | Optional. How long a browser may cache a preflight response (`Access-Control-Max-Age`). Omitted means the header is not sent | `"01:00:00"` |
+| `checkWebSocketOrigin` | `bool` | Optional. Whether WebSocket requests from other origins are refused. Defaults to `true` | `false` |
 
 ### Preflight caching
 
@@ -117,6 +117,22 @@ reuse the answer:
 
 Browsers cap the value: Chrome and Edge honour at most two hours, Firefox twenty-four.
 
+### Setting the origins of a deployment
+
+.NET configuration merges a list by position. If `appsettings.json` lists four origins and the deployment sets
+`Cirreum__Cors__Default__Origins__0` and `__1`, the other two stay allowed. To replace the whole list, set `Origins` to a
+single value, separated by commas or semicolons:
+
+```text
+Cirreum__Cors__Default__Origins = https://a.example.com;https://b.example.com
+```
+
+This works for every policy and from every configuration source, and wins over any list. Keep local origins in
+`appsettings.Development.json`; one that is allowed outside Development is logged as a warning, and so is a policy
+without origins.
+
+The environment variable `Cirreum_CORS_ALLOWEDCLIENTS` does the same for the `default` policy only, and wins over both.
+Its name is case-sensitive on Linux.
 ### Multiple Policies Example
 
 ```json
@@ -150,35 +166,39 @@ Browsers cap the value: Chrome and Edge honour at most two hours, Firefox twenty
 
 ### Using Specific Named Policies
 
-While `UseConfiguredCors()` automatically selects the default or first policy, you can also use specific policies:
+`UseConfiguredCors()` applies the `default` policy to every endpoint that does not name another:
 
 ```csharp
-// Use a specific named policy
-app.UseCors("public-api");
+app.MapGet("/catalog", GetCatalog).RequireCors("public-api");
 ```
 
-The `default` section is registered as the ASP.NET Core default policy, not under its section
-name. Apply it with `UseCors()` and look it up with
-`options.GetPolicy(options.DefaultPolicyName)`; `GetPolicy("Default")` returns `null`.
+The `default` section is the ASP.NET Core default policy, so `UseCors()` finds it, and so does `RequireCors("Default")`.
 
-### Accessing Pre-defined Policy Names
+### WebSockets
 
-The library provides constants for common policy names:
+Browsers do not apply CORS to WebSockets, so `UseConfiguredCors()` checks them itself. A WebSocket request from an
+origin that the CORS policy of the endpoint does not allow is refused with status 403. These pass:
 
-```csharp
-using Cirreum.Cors;
+- an origin the policy allows, wildcard subdomains included
+- the application's own origin
+- a request without an `Origin` header, which does not come from a browser
 
-// Use pre-defined policy name constants
-var defaultPolicy = Policies.DefaultPolicyName; // "Default"
-var allowAllPolicy = Policies.AllowAllPolicyName; // "AllowAll"
-// ... other predefined policy names
+Ordinary HTTP requests, such as webhooks, are not affected. If a proxy changes the host name, the application does not
+recognize its own public address: add that address to `origins`.
+
+To turn the check off for a policy, set `checkWebSocketOrigin` to `false`, in `appsettings.json` or in the environment:
+
+```text
+Cirreum__Cors__Default__CheckWebSocketOrigin = false
 ```
 
+ASP.NET Core's `WebSocketOptions.AllowedOrigins` compares exactly and does not understand `https://*.example.com`.
 ## Security Features
 
 ### HTTPS Enforcement
 
-The library automatically enforces HTTPS for all non-wildcard origins:
+An origin must be `*`, `https://host[:port]` or `https://*.host[:port]`. Surrounding spaces and a trailing slash are
+removed. Anything else stops the application at startup, because a browser would never send it:
 
 ```json
 // ✅ Valid configurations
@@ -193,6 +213,9 @@ The library automatically enforces HTTPS for all non-wildcard origins:
 // ❌ Invalid - will throw exception
 {
   "origins": ["http://api.example.com"] // HTTP not allowed for specific origins
+}
+{
+  "origins": ["https://example.com/portal"] // An origin has no path
 }
 ```
 
@@ -209,17 +232,15 @@ When `"*"` is present in the origins array, all other origins are ignored:
 
 ### Automatic Header Injection
 
-The library automatically adds the `X-Cirreum-App-Name` header to your CORS configuration to support Application identification.
+The library adds the `X-Cirreum-App-Name` header to every policy, because every Cirreum client sends it.
+
+## Form posts on .NET 11
+
+.NET 11 rejects a form post from another origin by default. A CORS policy from this package does not change that,
+because it does not allow credentials. If such an endpoint is protected by a bearer token and not by a cookie, opt out with
+`.DisableAntiforgery()`. Endpoints that read JSON are not affected.
 
 ## Advanced Usage
-
-### Custom Policy Selection
-
-The library uses this policy selection logic:
-
-1. If a "default" policy exists, it's used as the default policy
-2. If no "default" policy exists, the first configured policy is used
-3. You can override this by explicitly calling `UseCors("policy-name")`
 
 ### Wildcard Subdomain Support
 
@@ -234,8 +255,7 @@ The library supports subdomain wildcards:
 
 ## Requirements
 
-- **.NET Core**: Compatible with modern .NET applications
-- **ASP.NET Core**: Built for ASP.NET Core applications
+- **.NET 11** and ASP.NET Core
 - **Configuration section**: Requires `Cirreum:Cors` section in configuration
 
 ## Error Handling
@@ -244,7 +264,7 @@ The library provides clear error messages for common configuration issues:
 
 - **Missing configuration**: Throws `InvalidOperationException` if `Cirreum:Cors` section is missing
 - **No default policy**: Throws `InvalidOperationException` if no "Default" policy is configured
-- **HTTP origins**: Throws `ArgumentException` for HTTP origins when not using wildcards
+- **Origins**: Throws `InvalidOperationException` naming the origin and its policy when the origin can never match
 
 ## Contributing
 

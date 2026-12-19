@@ -35,6 +35,8 @@ public class CorsConfig {
 	/// List of allowed origins. Use ["*"] to allow any origin.
 	/// For subdomain wildcards, use format "https://*.domain.com".
 	/// All non-wildcard origins must use HTTPS.
+	/// In configuration this may also be a single value, separated by commas or semicolons, which replaces the list
+	/// from every configuration source.
 	/// </summary>
 	public List<string> Origins { get; set; } = [];
 
@@ -62,4 +64,10 @@ public class CorsConfig {
 	/// and the browser applies its own default.
 	/// </summary>
 	public TimeSpan? PreflightMaxAge { get; set; }
+
+	/// <summary>
+	/// Whether a WebSocket request is refused (status 403) when its origin is neither allowed by this policy nor the
+	/// application's own. Browsers do not apply CORS to WebSockets. Defaults to <see langword="true"/>.
+	/// </summary>
+	public bool CheckWebSocketOrigin { get; set; } = true;
 }
